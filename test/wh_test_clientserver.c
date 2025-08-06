@@ -26,7 +26,9 @@
 #include "wolfhsm/wh_error.h"
 
 #include "wolfhsm/wh_comm.h"
+#include "wolfhsm/wh_message_crypto.h"
 #include "wolfhsm/wh_transport_mem.h"
+#include "wolfssl/wolfcrypt/aes.h"
 
 #ifdef WOLFHSM_CFG_ENABLE_SERVER
 #include "wolfhsm/wh_nvm.h"
@@ -1704,6 +1706,118 @@ static int wh_ClientServer_PosixMemMapThreadTest(void)
 
     return WH_ERROR_OK;
 }
+
+#if !defined(NO_AES) && !defined(WOLFHSM_CFG_NO_CRYPTO)
+static int     whTest_CopyPacket = 0;
+static uint8_t packet[WH_COMM_MTU];
+static uint8_t packet_len;
+int            whTest_SendHook(void* c, uint16_t len, const void* data)
+{
+    if (!whTest_CopyPacket)
+        return wh_TransportMem_SendRequest(c, len, data);
+
+    memcpy(packet, data, len);
+    packet_len = len;
+    /* return error so that we can modify the request and send it manually to
+     * the server */
+    return WH_ERROR_NOTREADY;
+}
+
+static int whTest_ClientServerAesSizeCheck(void)
+{
+#define WH_TEST_AES_KEYSIZE 16
+#define WH_TEST_AES_TEXTSIZE 16
+    int     ret     = 0;
+    Aes     aes[1]  = {0};
+    uint8_t key[16] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                       0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10};
+    uint8_t iv[AES_BLOCK_SIZE];
+    uint8_t plainIn[WH_TEST_AES_TEXTSIZE] = {0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5,
+                                             0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb,
+                                             0xfc, 0xfd, 0xfe, 0xff};
+    uint8_t cipher[WH_TEST_AES_TEXTSIZE]  = {0};
+    uint8_t req[BUFFER_SIZE];
+    uint8_t resp[BUFFER_SIZE];
+    whTransportMemConfig tmcf[1] = {{
+        .req       = (whTransportMemCsr*)req,
+        .req_size  = sizeof(req),
+        .resp      = (whTransportMemCsr*)resp,
+        .resp_size = sizeof(resp),
+    }};
+
+    whTransportClientCb tccb[1]            = {WH_TRANSPORT_MEM_CLIENT_CB};
+    tccb[0].Send                           = whTest_SendHook;
+    whTransportMemClientContext tmcc[1]    = {0};
+    whCommClientConfig          cc_conf[1] = {
+        {.transport_cb      = tccb,
+                  .transport_context = (void*)tmcc,
+                  .transport_config  = (void*)tmcf,
+                  .client_id         = 123,
+                  .connect_cb        = _clientServerSequentialTestConnectCb}};
+    whClientContext client[1] = {0};
+    whClientConfig  c_conf[1] = {{.comm = cc_conf}};
+
+    whTransportServerCb         tscb[1]       = {WH_TRANSPORT_MEM_SERVER_CB};
+    whTransportMemServerContext tmsc[1]       = {0};
+    whCommServerConfig          cs_conf[1]    = {{
+                    .transport_cb      = tscb,
+                    .transport_context = (void*)tmsc,
+                    .transport_config  = (void*)tmcf,
+                    .server_id         = 124,
+    }};
+    whServerContext             server[1]     = {0};
+    whServerCryptoContext       crypto_ctx[1] = {{
+              .devId = INVALID_DEVID,
+    }};
+
+    whServerConfig s_conf[1] = {
+        {.comm_config = cs_conf, .crypto = crypto_ctx, .devId = INVALID_DEVID}};
+    clientServerSequentialTestServerCtx = server;
+
+    WH_TEST_RETURN_ON_FAIL(wh_Server_Init(server, s_conf));
+    WH_TEST_RETURN_ON_FAIL(wh_Client_Init(client, c_conf));
+
+    WH_TEST_RETURN_ON_FAIL(wh_Client_CommInitRequest(client));
+    WH_TEST_RETURN_ON_FAIL(wh_Server_HandleRequestMessage(server));
+    uint32_t client_id = 0, server_id = 0;
+    WH_TEST_RETURN_ON_FAIL(
+        wh_Client_CommInitResponse(client, &client_id, &server_id));
+    WH_TEST_ASSERT_RETURN(client_id == client->comm->client_id);
+    WH_TEST_ASSERT_RETURN(server_id == server->comm->server_id);
+
+    ret = wc_AesInit(aes, NULL, WH_DEV_ID);
+    WH_TEST_ASSERT_RETURN(ret == 0);
+    ret = wc_AesSetKey(aes, key, sizeof(key), iv, AES_ENCRYPTION);
+    WH_TEST_ASSERT_RETURN(ret == 0);
+    /* this should fire a request but the send hook will return not ready*/
+    whTest_CopyPacket = 1;
+    ret = wc_AesCbcEncrypt(aes, cipher, plainIn, sizeof(plainIn));
+    whTest_CopyPacket = 0;
+    WH_TEST_ASSERT_RETURN(ret == WH_ERROR_NOTREADY);
+
+    whMessageCrypto_GenericRequestHeader* hdr =
+        (whMessageCrypto_GenericRequestHeader*)(packet + 8);
+    whMessageCrypto_AesCbcRequest* aesReq =
+        (whMessageCrypto_AesCbcRequest*)(hdr + 1);
+    /* modify size */
+    aesReq->sz = 0xffff;
+    /* send the request ot the server  manually */
+    ret = wh_TransportMem_SendRequest(client->comm->transport_context,
+                                      packet_len, packet);
+    WH_TEST_ASSERT_RETURN(ret == 0);
+
+    /* handle the response from the server, this should result in an error resposne*/
+    ret = wh_Server_HandleRequestMessage(server);
+    WH_TEST_ASSERT_RETURN(ret == 0);
+
+    ret = wc_AesCbcEncrypt(aes, cipher, plainIn, sizeof(plainIn));
+
+    WH_TEST_RETURN_ON_FAIL(wh_Server_Cleanup(server));
+    WH_TEST_RETURN_ON_FAIL(wh_Client_Cleanup(client));
+
+    return ret;
+}
+#endif /* !NO_AES && !WOLFHSM_CFG_NO_CRYPTO */
 #endif /* WOLFHSM_CFG_TEST_POSIX && WOLFHSM_CFG_ENABLE_CLIENT && \
           WOLFHSM_CFG_ENABLE_SERVER */
 
@@ -1712,6 +1826,9 @@ int whTest_ClientServer(void)
 {
     printf("Testing client/server sequential: mem...\n");
     WH_TEST_ASSERT(0 == whTest_ClientServerSequential());
+#if !defined(NO_AES) && !defined(WOLFHSM_CFG_NO_CRYPTO)
+    WH_TEST_ASSERT(0 == whTest_ClientServerAesSizeCheck());
+#endif
 
 #if defined(WOLFHSM_CFG_TEST_POSIX)
     printf("Testing client/server: (pthread) mem...\n");
